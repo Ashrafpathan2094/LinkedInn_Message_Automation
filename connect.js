@@ -11,9 +11,10 @@ const SECTION_TITLES = [
 const COMPANY_COUNTS_FILE = "connected_companies.json";
 const DAILY_COUNTS_FILE = "connections_per_day.json";
 const MAX_PER_COMPANY = 3;
-// LinkedIn's weekly invite limit (100, verified on our account). The run also
-// stops as soon as LinkedIn shows its limit message.
-const WEEKLY_LIMIT = 100;
+// Our cap on invites per rolling 7 days. LinkedIn doesn't publish its own limit
+// (it was 100 when last checked on our account), so the run also stops as soon
+// as LinkedIn shows its limit message.
+const WEEKLY_LIMIT = 200;
 const MAX_SECTION_SCROLLS = 12;
 const MAX_NO_NEW_CONTENT = 3;
 const MAX_FAILED_IN_A_ROW = 3;
