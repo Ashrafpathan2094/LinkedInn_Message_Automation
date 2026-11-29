@@ -1,6 +1,7 @@
 const { chromium } = require("playwright");
 const fs = require("fs");
 const path = require("path");
+const { SKIP_COMPANIES, openProfileChecker } = require("./profile");
 
 const GROW_URL = "https://www.linkedin.com/mynetwork/grow/";
 // Tried in order — the second is only used if the first isn't on the page
@@ -611,7 +612,7 @@ async function waitBetweenConnections(page) {
 // ─── Process the cards in view ───────────────────────────────────────────────
 
 // Returns a reason string when the run should stop, otherwise null
-async function processVisibleCards(page, listMode, seen, counts, stats) {
+async function processVisibleCards(page, listMode, seen, counts, stats, profiles) {
   const rawCards = await collectCards(page, listMode);
   if (!rawCards) return "the list is no longer on the page";
 
@@ -643,9 +644,19 @@ async function processVisibleCards(page, listMode, seen, counts, stats) {
       continue;
     }
 
+    // only people who passed the headline checks cost a profile visit
+    const check = await profiles.check(card.profileUrl, card.headline);
+    if (check.stopReason) return check.stopReason;
+    if (check.skipReason) {
+      stats.skipped++;
+      console.log(`  ⏭️  Skipped ${card.name} — ${check.skipReason}`);
+      continue;
+    }
+
     console.log(`\n➡️  Connecting: ${card.name} (${card.profileUrl})`);
     console.log(`  📝 Headline: ${card.headline}`);
     console.log(`  🏢 Company: ${company || "unknown"}`);
+    console.log(`  🔎 Profile: ${check.summary}`);
     console.log(`  ✅ ${reason}`);
 
     let status = "dry_run";
@@ -729,6 +740,7 @@ async function processVisibleCards(page, listMode, seen, counts, stats) {
     `\n📦 Loaded invite counts for ${Object.keys(counts.companies).length} companies`,
   );
   console.log(`📅 Invites sent in the last 7 days: ${stats.weekly}/${WEEKLY_LIMIT}`);
+  console.log(`🚫 Skipping people who work at: ${SKIP_COMPANIES.join(", ")}`);
   if (DRY_RUN) {
     console.log("🧪 Dry run — no invites are sent and nothing is saved");
   }
@@ -752,6 +764,7 @@ async function processVisibleCards(page, listMode, seen, counts, stats) {
   });
 
   const page = await context.newPage();
+  let profiles = null;
 
   try {
     await page.goto(GROW_URL, { waitUntil: "load" });
@@ -759,6 +772,8 @@ async function processVisibleCards(page, listMode, seen, counts, stats) {
       throw new Error("Not logged in — run `node login.js` first");
     }
     console.log("✅ Grow page loaded — looking for the section.");
+    // profiles open in a second tab so the list keeps its place
+    profiles = await openProfileChecker(context, page, { saveCache: !DRY_RUN });
 
     let listMode = null;
     for (const title of SECTION_TITLES) {
@@ -783,6 +798,7 @@ async function processVisibleCards(page, listMode, seen, counts, stats) {
         seen,
         counts,
         stats,
+        profiles,
       );
       if (stopReason) {
         console.log(`\n🛑 Stopping: ${stopReason}`);
@@ -812,6 +828,7 @@ async function processVisibleCards(page, listMode, seen, counts, stats) {
   console.log(
     `\n🏁 Session complete. ${DRY_RUN ? "Would send" : "Sent"}: ${stats.sent} | Skipped: ${stats.skipped} | Last 7 days: ${stats.weekly}/${WEEKLY_LIMIT}`,
   );
+  if (profiles) console.log(`🔎 Profiles: ${profiles.summary()}`);
   try {
     await context.close();
   } catch {

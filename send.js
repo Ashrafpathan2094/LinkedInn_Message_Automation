@@ -1,6 +1,7 @@
 const { chromium } = require("playwright");
 const fs = require("fs");
 const { buildMessage } = require("./messages");
+const { SKIP_COMPANIES, openProfileChecker } = require("./profile");
 const path = require("path");
 const MESSAGED_USERS_FILE = "messaged_users.json";
 const DAILY_LIMIT = 250;
@@ -417,7 +418,7 @@ async function closeConversation(page) {
 
 // ─── Process a batch of visible buttons ──────────────────────────────────────
 
-async function processVisibleButtons(page, messagedUrlsSet, dailyCount) {
+async function processVisibleButtons(page, messagedUrlsSet, dailyCount, profiles) {
   await dismissIncomingMessageBubble(page);
   await closeAllOpenConversations(page);
 
@@ -446,6 +447,20 @@ async function processVisibleButtons(page, messagedUrlsSet, dailyCount) {
 
     console.log(`\n➡️  Processing: ${name} (${profileUrl})`);
     console.log(`  🏢 Company: ${company || "unknown"}`);
+
+    // skipped people aren't saved as messaged — the profile cache stops them
+    // from being opened again on the next runs
+    const check = await profiles.check(profileUrl, headline);
+    if (check.stopReason) {
+      console.log(`\n🛑 Stopping: ${check.stopReason}`);
+      return true;
+    }
+    if (check.skipReason) {
+      console.log(`  ⏭️  Skipped — ${check.skipReason}`);
+      await removeConnectionCard(page, profileUrl);
+      continue;
+    }
+    console.log(`  🔎 Profile: ${check.summary}`);
     console.log(`  📊 Daily count: ${dailyCount.value}/${DAILY_LIMIT}`);
 
     try {
@@ -609,6 +624,10 @@ function getLoginStopReason(url) {
     return;
   }
 
+  // profiles open in a second tab so the connections list keeps its place
+  console.log(`🚫 Skipping people who work at: ${SKIP_COMPANIES.join(", ")}`);
+  const profiles = await openProfileChecker(context, page);
+
   let previousScrollTop = -1;
   let previousScrollHeight = -1;
   let previousButtonCount = 0;
@@ -622,6 +641,7 @@ function getLoginStopReason(url) {
         page,
         messagedUrlsSet,
         dailyCount,
+        profiles,
       );
       if (limitReached) break;
 
@@ -669,6 +689,7 @@ function getLoginStopReason(url) {
   console.log(
     `\n🏁 Session complete. Total sent today: ${dailyCount.value}/${DAILY_LIMIT}`,
   );
+  console.log(`🔎 Profiles: ${profiles.summary()}`);
   try {
     await context.close();
   } catch {
