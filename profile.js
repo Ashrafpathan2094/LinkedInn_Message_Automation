@@ -1,14 +1,44 @@
-// Reads a person's current job and education from their LinkedIn profile, so
-// send.js and connect.js can skip people by company, or who aren't working.
+// Decides who send.js and connect.js invite or message, in two steps:
+//   1. The headline shown in the list: it mustn't name a SKIP_COMPANIES
+//      company. For connect.js, with CHECK_HEADLINES on (the default), it also
+//      needs a HEADLINE_KEYWORDS term (see keywords.js). send.js passes
+//      useKeywords: false, so it messages people whatever their headline says.
+//   2. Their profile (current job and education), only if .env says
+//      CHECK_PROFILES=true.
+//
+// Profile checks are off by default because LinkedIn restricted the account on
+// 5 December 2026 for accessing "an unusually high volume of LinkedIn profile
+// data", three days after the scripts began reading profiles.
 const fs = require("fs");
 const path = require("path");
+const { HEADLINE_KEYWORDS, EXCLUDE_KEYWORDS } = require("./keywords");
 
 // ─── Settings ────────────────────────────────────────────────────────────────
 
-// People whose current job is at one of these are skipped by send.js and
-// connect.js. Matching is case-insensitive and whole-word: "WSP" also matches
-// "WSP in India" but not "WSPN". A capital letter marks a word break, so
-// "SmartConnect" also matches "Smart Connect" and "smart-connect".
+// Settings from the .env file next to this one, if there is one
+try {
+  process.loadEnvFile(path.join(__dirname, ".env"));
+} catch (err) {
+  if (err.code !== "ENOENT") throw err;
+}
+
+// A switch's value, lowercased. Node keeps some "# comments" that follow a
+// value in .env, so anything after "#" is dropped here.
+function envSwitch(name) {
+  return (process.env[name] || "").split("#")[0].trim().toLowerCase();
+}
+
+// The headline needs a HEADLINE_KEYWORDS term and no EXCLUDE_KEYWORDS term
+// (connect.js only). Only "false" turns this off. Any other value, or no .env,
+// leaves it on.
+const CHECK_HEADLINES = envSwitch("CHECK_HEADLINES") !== "false";
+
+// Only "true" turns profile checks on. Any other value, or no .env, is off.
+const CHECK_PROFILES = envSwitch("CHECK_PROFILES") === "true";
+
+// People at one of these companies are skipped by send.js and connect.js: if
+// their headline names it, and (with CHECK_PROFILES on) if their current job on
+// their profile is there. termRegex() below explains how names match.
 const SKIP_COMPANIES = ["WSP", "SmartConnect"];
 
 // A profile is read once, then reused for this many days (people change jobs)
@@ -25,22 +55,68 @@ const EDUCATION_TESTID = "profile_EducationTopLevelSection";
 const LOGIN_URL_REGEX = /linkedin\.com\/(login|authwall|checkpoint|uas)/;
 const PAGE_CLOSED_REGEX = /Target page, context or browser has been closed/i;
 
-// ─── Who gets skipped ────────────────────────────────────────────────────────
+// ─── Matching ────────────────────────────────────────────────────────────────
 
 function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function companyRegex(name) {
-  const words = name.trim().replace(/([a-z])([A-Z])/g, "$1 $2").split(/\s+/);
+// Whole words, ignoring case: "WSP" matches "WSP in India" but not "WSPN", and
+// "intern" doesn't match "international". A space or a capital letter inside a
+// term marks a word break, which can also be "-", "_", "." or nothing, so
+// "SmartConnect" matches "smart-connect" and "final year" matches "Final-Year".
+function termRegex(term) {
+  const words = term.trim().replace(/([a-z])([A-Z])/g, "$1 $2").split(/\s+/);
   const pattern = words.map(escapeRegex).join("[\\s\\-_.]*");
   return new RegExp(`(?<![a-z0-9])${pattern}(?![a-z0-9])`, "i");
 }
 
+// The first term from the list that appears in the text, or null
+function findTerm(text, terms) {
+  if (!text) return null;
+  return terms.find((term) => termRegex(term).test(text)) || null;
+}
+
+// ─── Skip by headline ────────────────────────────────────────────────────────
+// Checked first, for everyone. The headline is already on screen, so this
+// never opens anything.
+
+/**
+ * Decides from the headline alone. With useKeywords, it must have a
+ * HEADLINE_KEYWORDS term and no EXCLUDE_KEYWORDS term; a missing headline has
+ * neither, so it's skipped. SKIP_COMPANIES applies either way.
+ *
+ * @param {string|null} headline  as shown in the list
+ * @param {boolean} [useKeywords]  apply the keyword lists (CHECK_HEADLINES by
+ *   default)
+ * @returns {{ skipReason: string|null, keyword: string|null }}  skipReason is
+ *   printed in the log; keyword is the HEADLINE_KEYWORDS term that matched,
+ *   or null when the keywords aren't used
+ */
+function checkHeadline(headline, useKeywords = CHECK_HEADLINES) {
+  let keyword = null;
+  if (useKeywords) {
+    keyword = findTerm(headline, HEADLINE_KEYWORDS);
+    if (!keyword) {
+      return { skipReason: "no HEADLINE_KEYWORDS term in headline", keyword };
+    }
+    const excluded = findTerm(headline, EXCLUDE_KEYWORDS);
+    if (excluded) return { skipReason: `headline says "${excluded}"`, keyword };
+  }
+  const company = findTerm(headline, SKIP_COMPANIES);
+  if (company) {
+    return { skipReason: `headline mentions "${company}" (skip list)`, keyword };
+  }
+  return { skipReason: null, keyword };
+}
+
+// ─── Skip by profile ─────────────────────────────────────────────────────────
+// Only with CHECK_PROFILES=true in .env.
+
 // The first SKIP_COMPANIES entry that one of their current jobs is at, or null
 function findSkippedCompany(currentJobs) {
   for (const term of SKIP_COMPANIES) {
-    const regex = companyRegex(term);
+    const regex = termRegex(term);
     const job = currentJobs.find((j) => j.company && regex.test(j.company));
     if (job) return { term, company: job.company };
   }
@@ -308,22 +384,50 @@ function isFresh(entry) {
 // ─── Checker ─────────────────────────────────────────────────────────────────
 
 /**
- * Opens a second tab for reading profiles, so the list in `listPage` keeps
- * its place. check() answers for one person:
+ * Returns check(), which answers for one person:
  *   skipReason  why to skip them (also when their profile couldn't be read), or null
  *   stopReason  why the whole run should stop, or null
- *   summary     what their profile says, for the log
+ *   summary     what their profile says, for the log, or null if it wasn't read
+ *   keyword     the HEADLINE_KEYWORDS term their headline matched, or null
+ * The headline is checked first. With CHECK_PROFILES on, people who pass have
+ * their profile read in a second tab, so the list in `listPage` keeps its place.
+ * useKeywords: false leaves out HEADLINE_KEYWORDS and EXCLUDE_KEYWORDS whatever
+ * CHECK_HEADLINES says (send.js uses this).
  */
-async function openProfileChecker(context, listPage, { saveCache = true } = {}) {
-  const cache = loadCache();
-  const tab = await context.newPage();
-  await listPage.bringToFront();
+async function openProfileChecker(
+  context,
+  listPage,
+  { saveCache = true, useKeywords = true } = {},
+) {
+  const keywordsOn = useKeywords && CHECK_HEADLINES;
+  if (useKeywords) {
+    console.log(
+      CHECK_HEADLINES
+        ? "🔤 Headline keywords ON (CHECK_HEADLINES in .env): only people whose headline has a HEADLINE_KEYWORDS term"
+        : "🔤 Headline keywords off (CHECK_HEADLINES=false in .env): headlines don't need a HEADLINE_KEYWORDS term",
+    );
+  } else {
+    console.log("🔤 Headline keywords not used here: headlines don't need a HEADLINE_KEYWORDS term, whatever CHECK_HEADLINES says");
+  }
+  console.log(
+    CHECK_PROFILES
+      ? "🔎 Profile checks ON (CHECK_PROFILES=true in .env): people who pass the headline checks get a profile visit"
+      : "🔎 Profile checks off (CHECK_PROFILES in .env): no profile visits",
+  );
+
+  const cache = CHECK_PROFILES ? loadCache() : {};
+  let tab = null;
+  if (CHECK_PROFILES) {
+    tab = await context.newPage();
+    await listPage.bringToFront();
+  }
 
   const failedThisRun = new Set();
   const stats = { read: 0, cached: 0, unreadable: 0, skipped: 0 };
   let failedInARow = 0;
 
-  async function check(profileUrl, headline) {
+  // Reads their profile (or the cache) and applies the profile rules
+  async function checkProfile(profileUrl, headline) {
     let profile = isFresh(cache[profileUrl]) ? cache[profileUrl] : null;
 
     if (profile) {
@@ -371,16 +475,34 @@ async function openProfileChecker(context, listPage, { saveCache = true } = {}) 
     return { skipReason, stopReason: null, summary: describeProfile(profile) };
   }
 
+  async function check(profileUrl, headline) {
+    const { skipReason, keyword } = checkHeadline(headline, keywordsOn);
+    if (skipReason) {
+      stats.skipped++;
+      return { skipReason, stopReason: null, summary: null, keyword };
+    }
+    if (!CHECK_PROFILES) {
+      return { skipReason: null, stopReason: null, summary: null, keyword };
+    }
+    return { ...(await checkProfile(profileUrl, headline)), keyword };
+  }
+
   const summary = () =>
-    `${stats.read} read, ${stats.cached} from cache, ${stats.unreadable} unreadable, ${stats.skipped} skipped`;
+    CHECK_PROFILES
+      ? `${stats.read} read, ${stats.cached} from cache, ${stats.unreadable} unreadable, ${stats.skipped} skipped`
+      : `checks off, none opened, ${stats.skipped} skipped by headline`;
 
   return { check, summary };
 }
 
 module.exports = {
   SKIP_COMPANIES,
+  CHECK_HEADLINES,
+  CHECK_PROFILES,
   openProfileChecker,
   // exported for testing
+  findTerm,
+  checkHeadline,
   parseProfileSections,
   findSkippedCompany,
   getNotWorkingReason,

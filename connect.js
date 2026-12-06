@@ -31,106 +31,8 @@ const EMAIL_REQUIRED_REGEX =
 // role="dialog" covers the older UI
 const DIALOG_SELECTOR = 'dialog[open], [role="dialog"]';
 
-// ─── Headline filters ────────────────────────────────────────────────────────
-// Terms match as whole words, case-insensitive: "HR" won't match "Shriram" and
-// "TA" won't match "Data". A space inside a term also matches "-", "_" or no
-// space, so "talent acquisition" catches "#TalentAcquisition" too.
-// Add your own terms anywhere in the list, e.g. "software development".
-
-const HEADLINE_KEYWORDS = [
-  // Talent acquisition
-  "talent acquisition",
-  "TA", // also short for "Teaching Assistant" on some student profiles
-  "talent partner",
-  "talent advisor",
-  "talent specialist",
-  "talent consultant",
-  "talent sourcer",
-  "talent sourcing",
-  "talent scout",
-  "talent hunter",
-  "talent researcher",
-  "talent lead",
-  "talent team",
-  "talent manager",
-  "talent management",
-  "head of talent",
-  "connecting talent",
-
-  // Recruiting & staffing
-  "recruiter",
-  "recruiters",
-  "recruiting",
-  "recruitment",
-  "recruit",
-  "sourcer",
-  "head hunter",
-  "head hunting",
-  "executive search",
-  "staffing",
-  "manpower",
-  "placement",
-  "placements",
-  "RPO",
-  "bench sales",
-
-  // Also catches hiring managers and founders who put "#hiring" in a headline
-  "hiring",
-
-  // HR
-  "HR",
-  "human resources",
-  "human resource",
-  "HRBP",
-  "HRIS",
-  "HRMS",
-  "HRM",
-  "HRD",
-  "HRO",
-  "CHRO",
-  "chief people officer",
-  "head of people",
-  "vp people",
-  "vp of people",
-  "people operations",
-  "people ops",
-  "people partner",
-  "people business partner",
-  "people and culture",
-  "people & culture",
-  "people team",
-  "people experience",
-  "people analytics",
-  "employee experience",
-  "employee relations",
-  "employee engagement",
-  "employer brand",
-  "employer branding",
-  "human capital",
-  "personnel",
-  "workforce planning",
-  "industrial relations",
-  "organizational development",
-  "organisational development",
-  "global mobility",
-
-  // HR specialisms
-  "total rewards",
-  "compensation and benefits",
-  "compensation & benefits",
-  "C&B",
-  "payroll",
-  "learning and development",
-  "learning & development",
-  "L&D",
-  "DEI",
-  "DEIB",
-  "diversity and inclusion",
-  "diversity & inclusion",
-];
-
-// Headlines with these belong to people who aren't working in HR yet
-const EXCLUDE_KEYWORDS = ["aspiring", "open to work"];
+// HEADLINE_KEYWORDS and EXCLUDE_KEYWORDS are in keywords.js, since send.js uses
+// them too. profile.js applies them (CHECK_HEADLINES in .env turns them off).
 
 // ─── File helpers ────────────────────────────────────────────────────────────
 
@@ -192,17 +94,6 @@ function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function termRegex(term) {
-  const pattern = escapeRegex(term.trim()).replace(/\s+/g, "[\\s\\-_]*");
-  return new RegExp(`(?<![a-z0-9])${pattern}(?![a-z0-9])`, "i");
-}
-
-// First term from the list that appears in the text, or null
-function findKeyword(text, terms) {
-  if (!text) return null;
-  return terms.find((term) => termRegex(term).test(text)) || null;
-}
-
 // Same rule send.js uses: text after "@" or "at", up to "|", "•" or newline
 function extractCompany(headline) {
   const atSign = headline?.match(/@([^|•\n]+)/);
@@ -245,33 +136,20 @@ function pickHeadline(lines, name) {
 }
 
 // ─── Who gets an invite ──────────────────────────────────────────────────────
+// The headline keywords and the other skip rules are in profile.js, shared
+// with send.js. Only the per-company cap is connect.js's own.
 
 /**
- * Decides whether one person from the list gets an invite.
- *
- * @param {string|null} headline  e.g. "Talent Acquisition at Acme | Hiring"
  * @param {string|null} company   parsed from the headline, null if none found
  * @param {Object<string, number>} companyCounts  invites sent so far, per company
- * @returns {{ connect: boolean, reason: string }}  reason is printed in the log
+ * @returns {string|null}  why to skip them (printed in the log), or null
  */
-function decideConnection(headline, company, companyCounts) {
-  const keyword = findKeyword(headline, HEADLINE_KEYWORDS);
-  if (!keyword) return { connect: false, reason: "no HR keyword in headline" };
-
-  const excluded = findKeyword(headline, EXCLUDE_KEYWORDS);
-  if (excluded) {
-    return { connect: false, reason: `headline says "${excluded}"` };
-  }
-
+function getCompanyCapReason(company, companyCounts) {
   // no company in the headline → still connect, it just isn't counted
   if (company && (companyCounts[company] || 0) >= MAX_PER_COMPANY) {
-    return {
-      connect: false,
-      reason: `already ${MAX_PER_COMPANY} invites at ${company}`,
-    };
+    return `already ${MAX_PER_COMPANY} invites at ${company}`;
   }
-
-  return { connect: true, reason: `matched "${keyword}"` };
+  return null;
 }
 
 // ─── DOM helpers ─────────────────────────────────────────────────────────────
@@ -633,18 +511,16 @@ async function processVisibleCards(page, listMode, seen, counts, stats, profiles
     }
 
     const company = extractCompany(card.headline);
-    const { connect, reason } = decideConnection(
-      card.headline,
-      company,
-      counts.companies,
-    );
-    if (!connect) {
+    const capReason = getCompanyCapReason(company, counts.companies);
+    if (capReason) {
       stats.skipped++;
-      console.log(`  ⏭️  Skipped ${card.name} — ${reason}`);
+      console.log(`  ⏭️  Skipped ${card.name} — ${capReason}`);
       continue;
     }
 
-    // only people who passed the headline checks cost a profile visit
+    // HEADLINE_KEYWORDS, SKIP_COMPANIES and the profile rules, all in
+    // profile.js. Only people whose headline passes can cost a profile visit,
+    // and only with CHECK_PROFILES on
     const check = await profiles.check(card.profileUrl, card.headline);
     if (check.stopReason) return check.stopReason;
     if (check.skipReason) {
@@ -656,8 +532,10 @@ async function processVisibleCards(page, listMode, seen, counts, stats, profiles
     console.log(`\n➡️  Connecting: ${card.name} (${card.profileUrl})`);
     console.log(`  📝 Headline: ${card.headline}`);
     console.log(`  🏢 Company: ${company || "unknown"}`);
-    console.log(`  🔎 Profile: ${check.summary}`);
-    console.log(`  ✅ ${reason}`);
+    if (check.summary) console.log(`  🔎 Profile: ${check.summary}`);
+    console.log(
+      `  ✅ ${check.keyword ? `matched "${check.keyword}"` : "headline keywords are off"}`,
+    );
 
     let status = "dry_run";
     if (!DRY_RUN) {
@@ -772,7 +650,7 @@ async function processVisibleCards(page, listMode, seen, counts, stats, profiles
       throw new Error("Not logged in — run `node login.js` first");
     }
     console.log("✅ Grow page loaded — looking for the section.");
-    // profiles open in a second tab so the list keeps its place
+    // reads profiles in a second tab, but only with CHECK_PROFILES=true in .env
     profiles = await openProfileChecker(context, page, { saveCache: !DRY_RUN });
 
     let listMode = null;

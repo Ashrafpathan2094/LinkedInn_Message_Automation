@@ -1,4 +1,8 @@
 node_modules/
 linkedin-session.json
 chrome-profile/
+*.log
 profile_cache.json
+connected_companies.json
+connections_per_day.json
+.env
