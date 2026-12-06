@@ -448,8 +448,8 @@ async function processVisibleButtons(page, messagedUrlsSet, dailyCount, profiles
     console.log(`\n➡️  Processing: ${name} (${profileUrl})`);
     console.log(`  🏢 Company: ${company || "unknown"}`);
 
-    // skipped people aren't saved as messaged — the profile cache stops them
-    // from being opened again on the next runs
+    // skipped people aren't saved as messaged, so they're checked again on the
+    // next run (a profile that was read is cached, so it isn't opened again)
     const check = await profiles.check(profileUrl, headline);
     if (check.stopReason) {
       console.log(`\n🛑 Stopping: ${check.stopReason}`);
@@ -460,7 +460,7 @@ async function processVisibleButtons(page, messagedUrlsSet, dailyCount, profiles
       await removeConnectionCard(page, profileUrl);
       continue;
     }
-    console.log(`  🔎 Profile: ${check.summary}`);
+    if (check.summary) console.log(`  🔎 Profile: ${check.summary}`);
     console.log(`  📊 Daily count: ${dailyCount.value}/${DAILY_LIMIT}`);
 
     try {
@@ -624,9 +624,11 @@ function getLoginStopReason(url) {
     return;
   }
 
-  // profiles open in a second tab so the connections list keeps its place
   console.log(`🚫 Skipping people who work at: ${SKIP_COMPANIES.join(", ")}`);
-  const profiles = await openProfileChecker(context, page);
+  // messages people whatever their headline says (HEADLINE_KEYWORDS are only
+  // for connect.js), and reads profiles in a second tab only with
+  // CHECK_PROFILES=true in .env
+  const profiles = await openProfileChecker(context, page, { useKeywords: false });
 
   let previousScrollTop = -1;
   let previousScrollHeight = -1;
