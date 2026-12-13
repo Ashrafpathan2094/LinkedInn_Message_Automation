@@ -17,7 +17,10 @@ const MAX_PER_COMPANY = 3;
 // as LinkedIn shows its limit message.
 const WEEKLY_LIMIT = 200;
 const MAX_SECTION_SCROLLS = 12;
-const MAX_NO_NEW_CONTENT = 3;
+// Scrolls in a row that may bring no new people before the list counts as
+// finished (each one waits up to LOAD_MORE_WAIT_MS for LinkedIn to load more)
+const MAX_NO_NEW_CONTENT = 6;
+const LOAD_MORE_WAIT_MS = 15000;
 const MAX_FAILED_IN_A_ROW = 3;
 const DRY_RUN = process.argv.includes("--dry-run");
 const HEADLESS = process.argv.includes("--headless");
@@ -30,6 +33,12 @@ const EMAIL_REQUIRED_REGEX =
 // LinkedIn's popups are native <dialog open> elements (no role attribute);
 // role="dialog" covers the older UI
 const DIALOG_SELECTOR = 'dialog[open], [role="dialog"]';
+// collectCards() marks the list it reads with this attribute. The marker is on
+// the list itself, not on its Connect buttons: once everyone in view is
+// invited there are no Connect buttons left, and the list must still be found
+// (to scroll it) and never mistaken for a popup to close.
+const LIST_ATTR = "data-auto-connect-list";
+const LIST_SELECTOR = `[${LIST_ATTR}]`;
 
 // HEADLINE_KEYWORDS and EXCLUDE_KEYWORDS are in keywords.js, since send.js uses
 // them too. profile.js applies them (CHECK_HEADLINES in .env turns them off).
@@ -192,6 +201,7 @@ async function scrollToTop(page) {
 async function openSectionList(page, title) {
   const titleRegex = new RegExp(`^\\s*${escapeRegex(title)}\\s*$`, "i");
   let stuckCount = 0;
+  let clickedInVain = false;
 
   for (let attempt = 1; attempt <= MAX_SECTION_SCROLLS; attempt++) {
     const heading = page.getByText(titleRegex).filter({ visible: true }).first();
@@ -242,10 +252,31 @@ async function openSectionList(page, title) {
     }
 
     if (kind === "show-all") {
-      const urlBefore = page.url();
       const showAll = page.locator('[data-auto-connect="show-all"]').first();
-      await showAll.scrollIntoViewIfNeeded();
-      await showAll.click();
+      const tries = `(${attempt}/${MAX_SECTION_SCROLLS})`;
+
+      // About a second after the Grow page loads, LinkedIn redraws its
+      // sections. That throws away the link we just marked, and a click that
+      // lands before it opens nothing. So give the page a moment first, and
+      // go round again (to mark the new link) if ours was replaced.
+      await page.waitForTimeout(2000);
+      if ((await showAll.count()) === 0) {
+        console.log(`🔄 LinkedIn redrew "${title}" — finding its "Show all" again ${tries}`);
+        continue;
+      }
+
+      // click() scrolls to the link itself and waits while it moves.
+      // (scrollIntoViewIfNeeded() doesn't: a redraw makes it fail with
+      // "Element is not attached to the DOM".)
+      const urlBefore = page.url();
+      try {
+        await showAll.click({ timeout: 5000 });
+      } catch (err) {
+        console.log(
+          `⚠️  Couldn't click "Show all" on "${title}" (${err.message.split("\n")[0]}) — trying again ${tries}`,
+        );
+        continue;
+      }
       console.log(`👆 Clicked "Show all" on "${title}"`);
 
       const dialogOpened = await page
@@ -256,7 +287,14 @@ async function openSectionList(page, title) {
         .then(() => true)
         .catch(() => false);
       if (dialogOpened) return "dialog";
-      return page.url() !== urlBefore ? "page" : null;
+      if (page.url() !== urlBefore) return "page";
+
+      // nothing opened: LinkedIn lost the click (it was still loading), so
+      // click once more before giving up on this section
+      if (clickedInVain) return null;
+      clickedInVain = true;
+      console.log(`⚠️  "Show all" on "${title}" opened nothing — trying once more ${tries}`);
+      continue;
     }
 
     console.log(
@@ -274,7 +312,7 @@ async function openSectionList(page, title) {
  * so sendInvite() can click exactly that one later.
  */
 async function collectCards(page, listMode) {
-  return page.evaluate(({ listMode, dialogSelector }) => {
+  return page.evaluate(({ listMode, dialogSelector, listAttr }) => {
     const isConnectButton = (button) =>
       /^invite .+ to connect$/i.test(button.getAttribute("aria-label") || "") ||
       /^connect$/i.test((button.innerText || "").trim());
@@ -295,6 +333,10 @@ async function collectCards(page, listMode) {
       listRoot = document.querySelector("main") || document.body;
     }
     if (!listRoot) return null;
+    for (const node of document.querySelectorAll(`[${listAttr}]`)) {
+      if (node !== listRoot) node.removeAttribute(listAttr);
+    }
+    listRoot.setAttribute(listAttr, "");
 
     window.__autoConnectSeq = window.__autoConnectSeq || 0;
     const cards = [];
@@ -339,23 +381,25 @@ async function collectCards(page, listMode) {
       });
     }
     return cards;
-  }, { listMode, dialogSelector: DIALOG_SELECTOR });
+  }, { listMode, dialogSelector: DIALOG_SELECTOR, listAttr: LIST_ATTR });
 }
 
 // Text of every popup and toast on screen, except the "Show all" list itself
 // (so a headline can never look like a LinkedIn warning)
 async function getPopupText(page) {
   return page.evaluate(
-    (dialogSelector) =>
+    ({ dialogSelector, listSelector }) =>
       [
         ...document.querySelectorAll(
           `${dialogSelector}, [role="alertdialog"], [role="alert"], [aria-live], .artdeco-modal, .artdeco-toast-item`,
         ),
       ]
-        .filter((el) => !el.querySelector("[data-auto-connect-id]"))
+        .filter(
+          (el) => !el.matches(listSelector) && !el.querySelector(listSelector),
+        )
         .map((el) => el.innerText || "")
         .join("\n"),
-    DIALOG_SELECTOR,
+    { dialogSelector: DIALOG_SELECTOR, listSelector: LIST_SELECTOR },
   );
 }
 
@@ -364,7 +408,8 @@ async function getPopupText(page) {
 async function closeExtraDialogs(page) {
   const extras = page
     .locator(DIALOG_SELECTOR)
-    .filter({ hasNot: page.locator("[data-auto-connect-id]") })
+    .and(page.locator(`:not(${LIST_SELECTOR})`))
+    .filter({ hasNot: page.locator(LIST_SELECTOR) })
     .filter({ visible: true });
 
   for (let i = (await extras.count()) - 1; i >= 0; i--) {
@@ -379,27 +424,40 @@ async function closeExtraDialogs(page) {
   }
 }
 
-// Scrolls the open list so LinkedIn loads more people
-async function scrollList(page, listMode) {
-  const lastCard = page.locator("[data-auto-connect-id]").last();
-  if ((await lastCard.count()) > 0) {
-    await lastCard.scrollIntoViewIfNeeded().catch(() => {});
-  }
+// How many people the list holds right now (invited or not)
+async function countListPeople(page) {
+  return page.evaluate((listSelector) => {
+    const list = document.querySelector(listSelector);
+    if (!list) return 0;
+    const urls = [...list.querySelectorAll('a[href*="/in/"]')].map(
+      (a) => a.href.split("?")[0],
+    );
+    return new Set(urls).size;
+  }, LIST_SELECTOR);
+}
 
-  await page.evaluate(({ listMode, dialogSelector }) => {
+// Scrolls the open list to its end so LinkedIn loads more people, then waits
+// until more people show up (or LOAD_MORE_WAIT_MS passes)
+async function scrollList(page, listMode) {
+  const peopleBefore = await countListPeople(page);
+
+  await page.evaluate(({ listMode, listSelector }) => {
+    const list = document.querySelector(listSelector);
+    // the last person in the list, whether or not they still have a Connect
+    // button — LinkedIn loads the next batch when the end comes into view
+    const links = list ? list.querySelectorAll('a[href*="/in/"]') : [];
+    links[links.length - 1]?.scrollIntoView({ block: "center" });
+
     if (listMode === "dialog") {
-      const dialog = [...document.querySelectorAll(dialogSelector)].find(
-        (d) => d.querySelector("[data-auto-connect-id]"),
-      );
-      if (!dialog) return;
+      if (!list) return;
       // the list scrolls inside the popup, not the page
-      for (const el of [dialog, ...dialog.querySelectorAll("*")]) {
+      for (const el of [list, ...list.querySelectorAll("*")]) {
         const { overflowY } = getComputedStyle(el);
         if (
           el.scrollHeight > el.clientHeight + 20 &&
           /(auto|scroll)/.test(overflowY)
         ) {
-          el.scrollBy({ top: 1200, behavior: "smooth" });
+          el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
         }
       }
       return;
@@ -407,18 +465,12 @@ async function scrollList(page, listMode) {
     const main = document.querySelector("main#workspace");
     if (main) main.scrollBy({ top: 1200, behavior: "smooth" });
     window.scrollBy({ top: 1200, behavior: "smooth" });
-  }, { listMode, dialogSelector: DIALOG_SELECTOR });
+  }, { listMode, listSelector: LIST_SELECTOR });
 
   // some lists load more with a button instead of on scroll — only look inside
   // the list, buttons on the page behind the popup can't be clicked
-  const listRoots = {
-    dialog: page
-      .locator(DIALOG_SELECTOR)
-      .filter({ has: page.locator("[data-auto-connect-id]") }),
-    section: page.locator('[data-auto-connect="section"]'),
-    page: page.locator("main"),
-  };
-  const loadMore = listRoots[listMode]
+  const loadMore = page
+    .locator(LIST_SELECTOR)
     .first()
     .getByRole("button", { name: /^(show more|load more)/i })
     .filter({ visible: true })
@@ -429,6 +481,10 @@ async function scrollList(page, listMode) {
   }
 
   await page.waitForTimeout(3500);
+  const deadline = Date.now() + LOAD_MORE_WAIT_MS - 3500;
+  while (Date.now() < deadline && (await countListPeople(page)) <= peopleBefore) {
+    await page.waitForTimeout(1000);
+  }
 }
 
 // ─── Invite action ────────────────────────────────────────────────────────────
@@ -445,8 +501,14 @@ async function sendInvite(page, card) {
   const button = page.locator(`[data-auto-connect-id="${card.id}"]`);
   if ((await button.count()) === 0) return "missing";
 
-  await button.scrollIntoViewIfNeeded();
-  await button.click({ timeout: 10000 });
+  // click() scrolls to the button itself. If LinkedIn redraws the card first,
+  // the button we marked is gone — the next pass marks the new one.
+  try {
+    await button.click({ timeout: 10000 });
+  } catch (err) {
+    if ((await button.count()) === 0) return "missing";
+    throw err;
+  }
   console.log("  🤝 Clicked Connect");
   await page.waitForTimeout(1500);
 
