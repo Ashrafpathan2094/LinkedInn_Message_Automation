@@ -12,9 +12,10 @@ const SECTION_TITLES = [
 const COMPANY_COUNTS_FILE = "connected_companies.json";
 const DAILY_COUNTS_FILE = "connections_per_day.json";
 const MAX_PER_COMPANY = 3;
-// Our cap on invites per rolling 7 days. LinkedIn doesn't publish its own limit
-// (it was 100 when last checked on our account), so the run also stops as soon
-// as LinkedIn shows its limit message.
+// Our cap on invites per week. The week runs Monday to Sunday in this
+// computer's time zone, so the count starts again at midnight on Monday.
+// LinkedIn doesn't publish its own limit (it was 100 when last checked on our
+// account), so the run also stops as soon as LinkedIn shows its limit message.
 const WEEKLY_LIMIT = 200;
 const MAX_SECTION_SCROLLS = 12;
 // Scrolls in a row that may bring no new people before the list counts as
@@ -69,17 +70,25 @@ function saveCounts(file, counts) {
   fs.writeFileSync(file, JSON.stringify(counts, null, 2));
 }
 
-function dayKey(daysAgo = 0) {
-  return new Date(Date.now() - daysAgo * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .slice(0, 10);
+// The local date as "YYYY-MM-DD", the key used in connections_per_day.json
+function dayKey(date = new Date()) {
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
 }
 
-// LinkedIn's limit is weekly, so add up today and the 6 days before it
+// The week runs Monday to Sunday, so add up Monday through today
 function countSentThisWeek(dailyCounts) {
+  const today = new Date();
+  const daysSinceMonday = (today.getDay() + 6) % 7; // getDay() is 0 on Sunday
   let total = 0;
-  for (let daysAgo = 0; daysAgo < 7; daysAgo++) {
-    total += dailyCounts[dayKey(daysAgo)] || 0;
+  for (let daysAgo = 0; daysAgo <= daysSinceMonday; daysAgo++) {
+    const day = new Date(
+      today.getFullYear(),
+      today.getMonth(),
+      today.getDate() - daysAgo,
+    );
+    total += dailyCounts[dayKey(day)] || 0;
   }
   return total;
 }
@@ -645,7 +654,7 @@ async function processVisibleCards(page, listMode, seen, counts, stats, profiles
         ? `${company}: ${counts.companies[company]}/${MAX_PER_COMPANY}`
         : "no company";
       console.log(
-        `  💾 ${DRY_RUN ? "Dry run, would send" : "Invite saved"} | ${companyCount} | Last 7 days: ${stats.weekly}/${WEEKLY_LIMIT}`,
+        `  💾 ${DRY_RUN ? "Dry run, would send" : "Invite saved"} | ${companyCount} | This week: ${stats.weekly}/${WEEKLY_LIMIT}`,
       );
     }
 
@@ -679,7 +688,9 @@ async function processVisibleCards(page, listMode, seen, counts, stats, profiles
   console.log(
     `\n📦 Loaded invite counts for ${Object.keys(counts.companies).length} companies`,
   );
-  console.log(`📅 Invites sent in the last 7 days: ${stats.weekly}/${WEEKLY_LIMIT}`);
+  console.log(
+    `📅 Invites sent this week (Monday to Sunday): ${stats.weekly}/${WEEKLY_LIMIT}`,
+  );
   console.log(`🚫 Skipping people who work at: ${SKIP_COMPANIES.join(", ")}`);
   if (DRY_RUN) {
     console.log("🧪 Dry run — no invites are sent and nothing is saved");
@@ -689,7 +700,7 @@ async function processVisibleCards(page, listMode, seen, counts, stats, profiles
   }
 
   if (stats.weekly >= WEEKLY_LIMIT) {
-    console.log("🛑 Weekly cap already reached. Try again in a few days!");
+    console.log("🛑 Weekly cap already reached. The count starts again on Monday.");
     return;
   }
 
@@ -766,7 +777,7 @@ async function processVisibleCards(page, listMode, seen, counts, stats, profiles
   }
 
   console.log(
-    `\n🏁 Session complete. ${DRY_RUN ? "Would send" : "Sent"}: ${stats.sent} | Skipped: ${stats.skipped} | Last 7 days: ${stats.weekly}/${WEEKLY_LIMIT}`,
+    `\n🏁 Session complete. ${DRY_RUN ? "Would send" : "Sent"}: ${stats.sent} | Skipped: ${stats.skipped} | This week: ${stats.weekly}/${WEEKLY_LIMIT}`,
   );
   if (profiles) console.log(`🔎 Profiles: ${profiles.summary()}`);
   try {
